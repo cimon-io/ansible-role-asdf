@@ -8,17 +8,17 @@
 
 - name: "set asdf_config_file based on home directory"
   set_fact:
-    asdf_config_file: "{{ getent_passwd[asdf_user][4] }}/.asdfrc"
+    asdf_config_file: "{{ ansible_facts.getent_passwd[asdf_user][4] }}/.asdfrc"
   when: asdf_dir is undefined and asdf_config_file is undefined
 
 - name: "set asdf_default_tool_versions_file based on home directory"
   set_fact:
-    asdf_default_tool_versions_file: "{{ getent_passwd[asdf_user][4] }}/.tool-versions"
+    asdf_default_tool_versions_file: "{{ ansible_facts.getent_passwd[asdf_user][4] }}/.tool-versions"
   when: asdf_dir is undefined and asdf_default_tool_versions_file is undefined
 
 - name: "set asdf_dir variable based on home directory"
   set_fact:
-    asdf_dir: "{{ getent_passwd[asdf_user][4] }}/.asdf"
+    asdf_dir: "{{ ansible_facts.getent_passwd[asdf_user][4] }}/.asdf"
   when: asdf_dir is undefined
 
 - name: "set asdf_config_file variable based on asdf_dir"
@@ -40,7 +40,7 @@
   retries: "{{ remote_package_retries }}"
   register: apt_deps_result
   until: apt_deps_result is succeeded
-  when: ansible_os_family == "Debian"
+  when: ansible_facts['os_family'] == "Debian"
 
 - name: "install asdf global dependencies with yum"
   yum:
@@ -49,7 +49,17 @@
   retries: "{{ remote_package_retries }}"
   register: yum_deps_result
   until: yum_deps_result is succeeded
-  when: ansible_os_family == "RedHat"
+  when: ansible_facts['os_family'] == "RedHat"
+
+- name: "install asdf global dependencies with pacman"
+  pacman:
+    name: "{{ asdf_pacman_global_dependencies }}"
+    state: present
+  become: True
+  retries: "{{ remote_package_retries }}"
+  register: pacman_deps_result
+  until: pacman_deps_result is succeeded
+  when: ansible_facts['os_family'] == "Archlinux"
 
 - name: "ensure asdf_dir presence and ownership"
   file:
@@ -59,13 +69,107 @@
     state: directory
   become: True
 
-- name: "install asdf"
-  git:
-    repo: "https://github.com/asdf-vm/asdf.git"
-    dest: "{{ asdf_dir }}"
-    version: "{{ asdf_version }}"
+# asdf v0.16+ (the Go rewrite) publishes prebuilt release binaries, and nothing
+# else from the repository is needed at runtime (0.20+ ships neither asdf.sh
+# nor bin/; `asdf completion <shell>` replaces the old completions/ files). So
+# asdf_dir is a plain data directory, not a git checkout. The clone also broke
+# re-runs: a fetch never writes refs/remotes/origin/HEAD (only a fresh clone
+# does), so on existing checkouts get_head_branch() crashes on the detached
+# HEAD ("'NoneType' object has no attribute 'startswith'"); dropping depth
+# only helps machines cloned after that change.
+# Building
+# from source needs a Go toolchain new enough for the go.mod `go` directive —
+# apt's golang-go on Debian 11/Ubuntu 22.04 is Go 1.18, which cannot even
+# parse the three-part directive ("invalid go version '1.23.4': must match
+# format 1.23"), so `make build` failed there. Installing the release binary
+# needs no compiler, and copy's checksum comparison replaces the binary on
+# version bumps (the old `make build` + `creates:` guard kept a stale binary
+# after a bump anyway).
+- name: "map platform to asdf release asset"
+  set_fact:
+    asdf_release: >-
+      asdf-{{ asdf_version }}-{{ {'Darwin': 'darwin', 'Linux': 'linux'}[ansible_facts['system']] }}-{{ {'x86_64': 'amd64', 'i386': '386', 'i686': '386', 'aarch64': 'arm64', 'arm64': 'arm64'}[ansible_facts['architecture']] }}
+
+- name: "download asdf release archive"
+  get_url:
+    url: "https://github.com/asdf-vm/asdf/releases/download/{{ asdf_version }}/{{ asdf_release }}.tar.gz"
+    dest: "/tmp/{{ asdf_release }}.tar.gz"
+    mode: "0644"
   become: True
   become_user: "{{ asdf_user }}"
+
+- name: "create asdf release extract directory"
+  file:
+    path: "/tmp/{{ asdf_release }}"
+    state: directory
+    mode: "0700"
+  become: True
+  become_user: "{{ asdf_user }}"
+
+- name: "check whether the extract directory exists"
+  # check mode only simulates the task above, so the two tasks below must not
+  # touch the directory until a real run has created it
+  stat:
+    path: "/tmp/{{ asdf_release }}"
+  register: asdf_release_dir_stat
+
+- name: "extract asdf release archive"
+  unarchive:
+    src: "/tmp/{{ asdf_release }}.tar.gz"
+    dest: "/tmp/{{ asdf_release }}"
+    remote_src: true
+    creates: "/tmp/{{ asdf_release }}/asdf"
+  when: not (ansible_check_mode and not asdf_release_dir_stat.stat.exists)
+  become: True
+  become_user: "{{ asdf_user }}"
+
+- name: "install asdf binary"
+  copy:
+    src: "/tmp/{{ asdf_release }}/asdf"
+    dest: "{{ asdf_dir }}/asdf"
+    mode: "0755"
+    remote_src: true
+  when: not (ansible_check_mode and not asdf_release_dir_stat.stat.exists)
+  become: True
+  become_user: "{{ asdf_user }}"
+
+# Keep {{ asdf_dir }}/bin/asdf pointing at the Go binary. asdf 0.16-0.18 shipped
+# a legacy bash wrapper there that prints the "upgrade to 0.16" notice on every
+# call, and shims written by pre-0.18 asdf exec bin/asdf; pointing it at the Go
+# binary keeps those shims on the working Go exec path. 0.18+ writes shims as
+# `exec asdf exec ...` (bare asdf -> /usr/local/bin/asdf), and 0.20+ ships no
+# bin/ at all, so the directory is created here (state=link cannot create a
+# symlink under a missing parent).
+- name: "ensure legacy bin directory exists"
+  file:
+    path: "{{ asdf_dir }}/bin"
+    owner: "{{ asdf_user }}"
+    group: "{{ asdf_group }}"
+    state: directory
+  become: True
+
+- name: "point legacy bin/asdf at the Go binary (silence migration notice)"
+  file:
+    src: "{{ asdf_dir }}/asdf"
+    dest: "{{ asdf_dir }}/bin/asdf"
+    state: link
+    force: yes
+  become: True
+
+- name: "create asdf bin symlink directory"
+  file:
+    path: "/usr/local/bin"
+    state: directory
+    mode: 0755
+  become: True
+
+- name: "symlink asdf binary to /usr/local/bin"
+  file:
+    src: "{{ asdf_dir }}/asdf"
+    dest: "/usr/local/bin/asdf"
+    state: link
+    force: yes
+  become: True
 
 - name: "source asdf script"
   template:

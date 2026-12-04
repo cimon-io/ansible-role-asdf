@@ -8,7 +8,7 @@
   register: apt_php_result
   until: apt_php_result is succeeded
   become: True
-  when: ansible_os_family == "Debian"
+  when: ansible_facts['os_family'] == "Debian"
 
 - name: "install php dependencies with yum"
   yum:
@@ -17,4 +17,14 @@
   register: yum_php_result
   until: yum_php_result is succeeded
   become: True
-  when: ansible_os_family == "RedHat"
+  when: ansible_facts['os_family'] == "RedHat"
+
+- name: "install php dependencies with pacman"
+  pacman:
+    name: "{{ asdf_pacman_php_dependencies }}"
+    state: present
+  retries: "{{ remote_package_retries }}"
+  register: pacman_php_result
+  until: pacman_php_result is succeeded
+  become: True
+  when: ansible_facts['os_family'] == "Archlinux"

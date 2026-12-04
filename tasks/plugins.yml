@@ -8,7 +8,7 @@
   register: apt_result
   until: apt_result is succeeded
   become: True
-  when: ansible_os_family == "Debian"
+  when: ansible_facts['os_family'] == "Debian"
 
 - name: "install plugin dependencies with yum"
   yum:
@@ -17,13 +17,26 @@
   register: yum_result
   until: yum_result is succeeded
   become: True
-  when: ansible_os_family == "RedHat"
+  when: ansible_facts['os_family'] == "RedHat"
+
+- name: "install plugin dependencies with pacman"
+  pacman:
+    name: "{{ asdf_pacman_optional_dependencies }}"
+    state: present
+  retries: "{{ remote_package_retries }}"
+  register: pacman_result
+  until: pacman_result is succeeded
+  become: True
+  when: ansible_facts['os_family'] == "Archlinux" and asdf_pacman_optional_dependencies|length > 0
 
 - name: "install plugins"
-  command: "bash -lc 'source /etc/profile.d/asdf.sh && asdf plugin-add {{ item.name }} {{ item.repository | default() }}'"
+  command: "asdf plugin add {{ item.name }} {{ item.repository | default() }}"
   args:
     creates: "{{ asdf_dir }}/plugins/{{ item.name }}"
-  with_items: "{{ asdf_plugins }}"
+  environment:
+    PATH: "/usr/local/bin:{{ ansible_facts.env.PATH }}"
+    ASDF_DATA_DIR: "{{ asdf_dir }}"
+  loop: "{{ asdf_plugins }}"
   when: asdf_plugins | length > 0
   become: True
   become_user: "{{ asdf_user }}"
@@ -32,53 +45,83 @@
 - name: "nodejs specific tasks"
   include_tasks: "plugins/nodejs.yml"
   when: '"nodejs" in item["name"]'
-  with_items: "{{ asdf_plugins }}"
+  loop: "{{ asdf_plugins }}"
 
 - name: "erlang specific tasks"
   include_tasks: "plugins/erlang.yml"
   when: '"erlang" in item["name"]'
-  with_items: "{{ asdf_plugins }}"
+  loop: "{{ asdf_plugins }}"
 
 - name: "ruby specific tasks"
   include_tasks: "plugins/ruby.yml"
   when: '"ruby" in item["name"]'
-  with_items: "{{ asdf_plugins }}"
+  loop: "{{ asdf_plugins }}"
 
 - name: "php specific tasks"
   include_tasks: "plugins/php.yml"
   when: '"php" in item["name"]'
-  with_items: "{{ asdf_plugins }}"
+  loop: "{{ asdf_plugins }}"
+
+- name: "check if pinned versions are known to their plugin"
+  command: "asdf list all {{ item.0.name }} {{ item.1 }}"
+  environment:
+    PATH: "/usr/local/bin:{{ ansible_facts.env.PATH }}"
+    ASDF_DATA_DIR: "{{ asdf_dir }}"
+  loop: "{{ asdf_plugins | subelements('versions', skip_missing=True) }}"
+  when: asdf_plugins | length > 0
+  become: True
+  become_user: "{{ asdf_user }}"
+  register: asdf_pinned_version_check
+  changed_when: False
+  failed_when: False
+
+- name: "update plugins that don't know a pinned version"
+  command: "asdf plugin update {{ item }}"
+  environment:
+    PATH: "/usr/local/bin:{{ ansible_facts.env.PATH }}"
+    ASDF_DATA_DIR: "{{ asdf_dir }}"
+  loop: "{{ asdf_pinned_version_check.results
+            | selectattr('rc', 'defined')
+            | selectattr('rc', 'ne', 0)
+            | map(attribute='item.0.name')
+            | unique }}"
+  loop_control:
+    label: "{{ item }}"
+  when: asdf_plugins | length > 0
+  become: True
+  become_user: "{{ asdf_user }}"
 
 - name: "install apps"
-  command: "bash -lc 'source /etc/profile.d/asdf.sh && asdf install {{ item.0.name }} {{ item.1 }}'"
+  command: "asdf install {{ item.0.name }} {{ item.1 }}"
   args:
     creates: "{{ asdf_dir }}/installs/{{ item.0.name }}/{{ item.1 }}"
-  with_subelements:
-    - "{{ asdf_plugins }}"
-    - versions
-    - flags:
-      skip_missing: True
+  environment:
+    PATH: "/usr/local/bin:{{ ansible_facts.env.PATH }}"
+    ASDF_DATA_DIR: "{{ asdf_dir }}"
+  loop: "{{ asdf_plugins | subelements('versions', skip_missing=True) }}"
   when: asdf_plugins | length > 0
   become: True
   become_user: "{{ asdf_user }}"
 
 - name: "uninstall apps"
-  command: "bash -lc 'source /etc/profile.d/asdf.sh && asdf uninstall {{ item.0.name }} {{ item.1 }}'"
+  command: "asdf uninstall {{ item.0.name }} {{ item.1 }}"
   args:
     removes: "{{ asdf_dir }}/installs/{{ item.0.name }}/{{ item.1 }}"
-  with_subelements:
-    - "{{ asdf_plugins }}"
-    - delete_versions
-    - flags:
-      skip_missing: True
+  environment:
+    PATH: "/usr/local/bin:{{ ansible_facts.env.PATH }}"
+    ASDF_DATA_DIR: "{{ asdf_dir }}"
+  loop: "{{ asdf_plugins | subelements('delete_versions', skip_missing=True) }}"
   when: asdf_plugins | length > 0
   become: True
   become_user: "{{ asdf_user }}"
 
 - name: "set global app versions"
-  command: "bash -lc 'source /etc/profile.d/asdf.sh && asdf global {{ item.name }} {{ item.global | default(item.versions | difference(item.delete_versions|default([])) | sort | first) }}'"
+  command: "asdf set -u {{ item.name }} {{ item.global | default(item.versions | difference(item.delete_versions|default([])) | sort | first) }}"
+  environment:
+    PATH: "/usr/local/bin:{{ ansible_facts.env.PATH }}"
+    ASDF_DATA_DIR: "{{ asdf_dir }}"
   when: item.versions is defined
-  with_items: "{{ asdf_plugins }}"
+  loop: "{{ asdf_plugins }}"
   become: True
   become_user: "{{ asdf_user }}"
 
@@ -89,11 +132,11 @@
     owner: "{{ asdf_user }}"
     group: "{{ asdf_group }}"
     mode: 0644
-  become: True
+  become: true
   become_user: "{{ asdf_user }}"
 
 - name: "set group permissions"
-  become: yes
+  become: true
   file:
     path: "{{ asdf_dir }}"
     owner: "{{ asdf_user }}"
